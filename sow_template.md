@@ -23,7 +23,7 @@
 
 ### 1.2 Core Game Rules & Win/Draw Conditions
 - **Turn Mechanics:** The first client who connects will be player one, while the second becomes player 2. Each will be assigned them when the game starts, each player will receive their layout and their five ships, with the option to place their ships or have them randomly assigned. Player 1 will fire first, with one shot per turn, after the shot is launched, it will switch to the next player. Additional actions taken by a player outside of their turn will be rejected.
-- **Victory Condition:** [Define how a player wins the game] Once all 17 ship slots are hit, the server will send a game over alert with the winner displayed to both clients, if a player disconnects then the other player will with by forfeit.
+- **Victory Condition:** Once all 17 ship slots are hit, the server will send a game over alert with the winner displayed to both clients, if a player disconnects then the other player will with by forfeit.
 - **Draw/Tie Condition:** A 50 shot limit will be implemented, if all shots are exhausted and both players still have standing ships, the person with the most hits landed on ships wins, otherwise if it is even a tie will be called. For a draw, players can submit a draw request that the other player will receive, with an accept or deny option.
 
 ---
@@ -94,27 +94,30 @@
 ## 4. Coding & AI Implementation Plan (Sprint 3)
 
 - **Permitted AI Tools:** [e.g., GitHub Copilot, ChatGPT, Claude]
-- **AI Prompting & Constraint Strategy:** Explain how you will constrain AI models to generate code (in Python or your chosen language) that adheres strictly to the protocol blueprint and FSM designed in Sprints 1 & 2.
-- **Implementation Risk Management:** Detail your plan to leverage past programming experience and manage time to ensure code completion on schedule.
+- **AI Prompting & Constraint Strategy:** The protocol and FSM were planned by hand in order to set specific guidelines for AI to follow, and working incrementally to finish the tasks involving them in order to ensure the AI did not overreach, and only having it provide specific product, while overseeing and testing all code as it was written. 
+- **Implementation Risk Management:** Timeline and estimated time to do each tasks is planned out in order to divide work up into clusters to not overwhelm and make sure things are able to be double checked in depth. 
 
 ---
 
 ## 5. CML Multi-Subnet Topology & Wireshark Deployment Plan (Sprint 4 & 5 Deliverable)
 
-> For now you can use the topology below. We may update this when we get to defining subnets.
+The deployed topology uses a single router, GW-R1, as the default gateway for all three subnets. Full verification output is in [`sprint_4_network_report.md`](sprint_4_network_report.md), and the CML lab export is `sprint_4_topology.yaml`.
 
 ### 5.1 Subnet & Router Design
-- **Subnet A (Client 1):** `192.168.10.0/24` (Interface `Gi0/1` on Router R1)
-- **Subnet B (Client 2):** `192.168.11.0/24` (Interface `Gi0/2` on Router R1)
-- **Subnet C (Game Server):** `192.168.20.0/24` (Interface `Gi0/1` on Router R2)
-- **Router Backbone:** `10.0.0.0/30` (Interface `Gi0/0` on R1 <-> `Gi0/0` on R2)
+- **Subnet A (Client 1):** `192.168.10.0/24` (Interface `Gi0/1` on R1, `192.168.10.1`)
+- **Subnet B (Client 2):** `192.168.11.0/24` (Interface `Gi0/2` on R1, `192.168.11.1`)
+- **Subnet C (Game Server):** `192.168.20.0/24` (Interface `Gi0/3` on R1, `192.168.20.1`)
+- **Uplink:** `Gi0/0` on R1 takes a DHCP address from the External Connector and is the NAT outside interface. All three LAN subnets are directly connected to R1, so no static routes are needed between them.
 
 ### 5.2 DHCP Pools & DNS Configuration Plan
-- **Router R1 DHCP Pool 1 (`CLIENT1_POOL`):** Leases `192.168.10.10` - `192.168.10.50`, gateway `192.168.10.1`, DNS `10.0.0.2`.
-- **Router R1 DHCP Pool 2 (`CLIENT2_POOL`):** Leases `192.168.11.10` - `192.168.11.50`, gateway `192.168.11.1`, DNS `10.0.0.2`.
-- **Router R2 Authoritative DNS:** Configured with `ip dns server` and static host mapping `server.[yourlastname].edu` -> `192.168.20.100`.
+- **R1 DHCP Pool 1 (`CLIENT1_POOL`):** `192.168.10.0/24`, gateway `192.168.10.1`, DNS `192.168.10.1`.
+- **R1 DHCP Pool 2 (`CLIENT2_POOL`):** `192.168.11.0/24`, gateway `192.168.11.1`, DNS `192.168.11.1`.
+- **R1 Authoritative DNS:** `ip dns server` with static host mapping `ip host server.wing.edu 192.168.20.100`.
+- **Game Server:** static `192.168.20.100/24`, default gateway `192.168.20.1`.
 
 ### 5.3 Deployment Strategy & Wireshark Trace Capture
-- **CML Deployment Strategy:** Deploy `server.py` onto Subnet C node (`192.168.20.100`) behind Router R2, and `client.py` onto Subnet A and Subnet B nodes behind Router R1.
+- **CML Deployment Strategy:** `server.py` runs on GW-Server (Subnet C, `192.168.20.100`); `client.py` runs on GW-Client1 (Subnet A) and GW-Client2 (Subnet B), connecting with `-i server.wing.edu`.
+- **Sprint 4 Captures:** DNS query and response for `server.wing.edu` (`sprint_4_dns_lookup.pcap`).
+- **Sprint 5 Impairment Testing:** CML link condition on the R1 Gi0/3 ↔ GW-Server link (100-250 ms latency, 20 ms jitter, 5-10% loss), with a capture of gameplay and a mid-game reconnect saved as `sprint_5_degraded_network.pcap`.
 - **Cisco Infrastructure Configuration:** Router R1 DHCP pools (`CLIENT1_POOL`, `CLIENT2_POOL`) and Router R2 authoritative DNS (`ip host server.[lastname].edu 192.168.20.100`).
 - **Wireshark Trace Capture Plan:** Capture DHCP DORA exchange (`dhcp_negotiation.pcap`) and DNS query/response resolution (`dns_lookup.pcap`).
