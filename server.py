@@ -1,8 +1,10 @@
 import argparse
+import random
 import selectors
 import socket
 import sys
-import random
+import time
+
 from protocol import extract_lines, parse_message, encode_message, build_message
 
 
@@ -11,6 +13,8 @@ FLEET = {"Carrier": 5, "Battleship": 4, "Cruiser": 3, "Submarine": 3, "Destroyer
 TOTAL_SHIP_CELLS = 17
 SHOT_LIMIT = 50
 PLAYER_IDS = ("Player_1", "Player_2")
+ACTIVE_STATES = ("SHIP_PLACEMENT", "PLAYER_TURN", "DRAW_PENDING")
+GRACE_SECONDS = 60
 
 
 class ClientConn:
@@ -45,6 +49,8 @@ class GameSession:
         self.hits = {"Player_1": 0, "Player_2": 0}
         self.shots_fired = {"Player_1": 0, "Player_2": 0}
         self.draw_offered_by = None
+        self.layouts = {}
+        self.disconnected = {}
 
 
 def parse_args():
@@ -78,21 +84,23 @@ def accept_client(sel, listen_sock):
     print(f"[SERVER] Connection from {addr[0]}:{addr[1]}")
 
 
-def teardown(sel, conn, session):
-    """Unregister and close a client connection (safe to call twice)."""
+def teardown(sel, conn, session, cause="connection closed", deliberate=False):
+    """Close a connection; hold the seat on an abrupt drop, forfeit on a deliberate quit."""
     if conn.closed:
         return
     sel.unregister(conn.sock)
     conn.sock.close()
     conn.closed = True
-    print(f"[SERVER] {conn.addr[0]}:{conn.addr[1]} disconnected")
+    print(f"[SERVER] {conn.addr[0]}:{conn.addr[1]} disconnected ({cause})")
     pid = conn.player_id
     if session.players.get(pid) is not conn:
         return
-    if session.state in ("SHIP_PLACEMENT", "PLAYER_TURN", "DRAW_PENDING"):
+    if session.state not in ACTIVE_STATES:
+        del session.players[pid]
+    elif deliberate:
         end_game(sel, session, "FORFEIT", opponent(pid))
     else:
-        del session.players[pid]
+        hold_seat(sel, session, pid)
 
 
 def handle_read(sel, conn, session):
@@ -101,11 +109,11 @@ def handle_read(sel, conn, session):
         data = conn.sock.recv(4096)
     except BlockingIOError:
         return
-    except OSError:
-        teardown(sel, conn, session)
+    except OSError as error:
+        teardown(sel, conn, session, f"caught {type(error).__name__}")
         return
     if not data:
-        teardown(sel, conn, session)
+        teardown(sel, conn, session, "0-byte EOF")
         return
     conn.inbuf += data
     for line in extract_lines(conn.inbuf):
@@ -133,14 +141,14 @@ def handle_write(sel, conn, session):
         sent = conn.sock.send(conn.outbuf)
     except BlockingIOError:
         return
-    except OSError:
-        teardown(sel, conn)
+    except OSError as error:
+        teardown(sel, conn, session, f"caught {type(error).__name__}")
         return
     del conn.outbuf[:sent]
     if not conn.outbuf:
         sel.modify(conn.sock, selectors.EVENT_READ, data=conn)
         if conn.close_after_send:
-            teardown(sel, conn, session)
+            teardown(sel, conn, session, "closed by server")
 
 
 def send_error(sel, conn, code, text, ref_msg_type):
@@ -174,8 +182,17 @@ def handle_connect(sel, conn, session, payload):
     if not isinstance(alias, str) or not 1 <= len(alias) <= 16:
         send_error(sel, conn, "MALFORMED_MESSAGE", "alias must be a 1-16 character string", "CONNECT")
         return
+    for pid in session.disconnected:
+        if session.players[pid].alias == alias:
+            resume_player(sel, conn, session, pid)
+            return
     if session.state != "WAITING_FOR_PLAYERS" or len(session.players) >= 2:
         send_error(sel, conn, "GAME_FULL", "Game can only take a maximum of two players, please wait for the next game", "CONNECT")
+        conn.close_after_send = True
+        return
+
+    if any(other.alias == alias for other in session.players.values()):
+        send_error(sel, conn, "ALIAS_TAKEN", f"The name {alias} is already in use, pick another", "CONNECT")
         conn.close_after_send = True
         return
 
@@ -210,9 +227,9 @@ def handle_connect(sel, conn, session, payload):
     print("[SERVER] Both players seated, starting ship placement")
 
 
+
 def opponent(pid):
     """Return the other player's ID."""
-
     return "Player_2" if pid == "Player_1" else "Player_1"
 
 
@@ -296,6 +313,8 @@ def end_game(sel, session, reason, winner):
     """Update the leaderboard, broadcast GAME_OVER, close both players, and reset."""
     session.state = "GAME_OVER"
     for pid, conn in session.players.items():
+        if reason == "ABANDONED":
+            break
         record = session.leaderboard.setdefault(conn.alias, {"wins": 0, "losses": 0, "draws": 0})
         if winner is None:
             record["draws"] += 1
@@ -339,6 +358,7 @@ def handle_place_ships(sel, conn, session, payload):
         send_error(sel, conn, "MALFORMED_MESSAGE", "mode must be MANUAL or RANDOM", "PLACE_SHIPS")
         return
     session.fleets[pid] = fleet
+    session.layouts[pid] = ships
     session.placed.add(pid)
     ack = {"ships": ships, "waiting_for_opponent": len(session.placed) < 2}
     queue_message(sel, conn, build_message("PLACEMENT_ACK", "SERVER", ack))
@@ -362,6 +382,9 @@ def handle_shot(sel, conn, session, payload):
     pid = conn.player_id
     if session.state != "PLAYER_TURN":
         send_error(sel, conn, "INVALID_STATE", "Shots are not allowed now", "SHOT")
+        return
+    if session.disconnected:
+        send_error(sel, conn, "INVALID_STATE", paused_message(session), "SHOT")
         return
     if pid != session.active_turn:
         send_error(sel, conn, "NOT_YOUR_TURN", f"It is {session.active_turn}'s turn", "SHOT")
@@ -414,6 +437,9 @@ def handle_draw_offer(sel, conn, session, payload):
     if session.state != "PLAYER_TURN":
         send_error(sel, conn, "INVALID_STATE", "A draw cannot be offered now", "DRAW_OFFER")
         return
+    if session.disconnected:
+        send_error(sel, conn, "INVALID_STATE", paused_message(session), "DRAW_OFFER")
+        return
     if pid != session.active_turn:
         send_error(sel, conn, "NOT_YOUR_TURN", "You can only offer a draw on your turn", "DRAW_OFFER")
         return
@@ -446,8 +472,86 @@ def handle_draw_response(sel, conn, session, payload):
 
 
 def handle_disconnect(sel, conn, session, payload):
-    """Close the connection on a DISCONNECT message (forfeits an active game)."""
-    teardown(sel, conn, session)
+    """Close the connection on a DISCONNECT message; this forfeits an active game."""
+    teardown(sel, conn, session, "DISCONNECT message", deliberate=True)
+
+
+def hold_seat(sel, session, pid):
+    """Keep a dropped player's game state for the grace period and tell the opponent."""
+    other = opponent(pid)
+    if other in session.disconnected:
+        print("[SERVER] Both players are disconnected, abandoning the game")
+        end_game(sel, session, "ABANDONED", None)
+        return
+    if session.state == "DRAW_PENDING":
+        session.state = "PLAYER_TURN"
+        session.draw_offered_by = None
+    session.disconnected[pid] = time.monotonic() + GRACE_SECONDS
+    alias = session.players[pid].alias
+    print(f"[SERVER] {pid} ({alias}) marked TEMPORARILY_DISCONNECTED, holding seat for {GRACE_SECONDS}s")
+    print(f"[SERVER] Game state preserved in memory: state={session.state}, "
+          f"turn={session.active_turn}, hits={session.hits}, shots={session.shots_fired}")
+    notice = {"player_id": pid, "alias": alias, "grace_seconds": GRACE_SECONDS}
+    queue_message(sel, session.players[other], build_message("PLAYER_DISCONNECTED", "SERVER", notice))
+
+
+def paused_message(session):
+    """Explain that play is paused until the missing player returns."""
+    names = ", ".join(session.players[pid].alias for pid in session.disconnected)
+    return f"Game paused: waiting for {names} to reconnect"
+
+
+def expire_disconnects(sel, session):
+    """Forfeit the game for any player whose grace period has run out."""
+    now = time.monotonic()
+    for pid, deadline in list(session.disconnected.items()):
+        if now >= deadline:
+            print(f"[SERVER] Grace period expired for {pid}, opponent wins by forfeit")
+            del session.disconnected[pid]
+            end_game(sel, session, "FORFEIT", opponent(pid))
+            return
+
+
+def shot_history(session, target):
+    """List every shot fired at target's board with its HIT or MISS result."""
+    ship_cells_hit = set().union(*session.fleets.get(target, {}).values())
+    return [
+        {"row": row, "col": col, "result": "HIT" if (row, col) in ship_cells_hit else "MISS"}
+        for row, col in sorted(session.shots_received[target])
+    ]
+
+
+def resume_payload(session, pid, returning_alias):
+    """Build the full game snapshot one player needs to redraw their screen."""
+    other = opponent(pid)
+    return {
+        "your_player_id": pid,
+        "opponent_alias": session.players[other].alias,
+        "phase": session.state,
+        "fleet": [{"name": name, "length": length} for name, length in FLEET.items()],
+        "your_ships": session.layouts.get(pid),
+        "opponent_placed": other in session.placed,
+        "shots_at_you": shot_history(session, pid),
+        "your_shots": shot_history(session, other),
+        "scores": score_table(session),
+        "next_turn": session.active_turn,
+        "shot_limit": SHOT_LIMIT,
+        "message": f"{returning_alias} reconnected, game resumed",
+    }
+
+
+def resume_player(sel, conn, session, pid):
+    """Attach a returning player's new socket to their seat and send STATE_RESUME to both."""
+    del session.disconnected[pid]
+    conn.player_id = pid
+    conn.alias = session.players[pid].alias
+    session.players[pid] = conn
+    print(f"[SERVER] {conn.alias} reconnected from {conn.addr[0]}:{conn.addr[1]}, "
+          f"reattached as {pid}")
+    for player in PLAYER_IDS:
+        if player not in session.disconnected:
+            payload = resume_payload(session, player, conn.alias)
+            queue_message(sel, session.players[player], build_message("STATE_RESUME", "SERVER", payload))
 
 
 HANDLERS = {
@@ -490,6 +594,7 @@ def main():
                         handle_read(sel, conn, session)
                     if mask & selectors.EVENT_WRITE and not conn.closed:
                         handle_write(sel, conn, session)
+            expire_disconnects(sel, session)
     except KeyboardInterrupt:
         print("\n[SERVER] Shutting down")
     finally:

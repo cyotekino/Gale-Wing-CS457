@@ -1,5 +1,6 @@
 import argparse
 import socket
+import struct
 import sys
 import threading
 
@@ -26,6 +27,8 @@ class ClientState:
         self.outgoing = {}
         self.scores = None
         self.next_turn = None
+        self.paused_for = None
+        self.quitting = False
 
     def opponent_id(self):
         """Return the opponent's player ID."""
@@ -33,7 +36,8 @@ class ClientState:
 
     def my_turn(self):
         """Return True when it is this player's turn to fire."""
-        return self.phase == "PLAYING" and self.next_turn == self.player_id
+        return (self.phase == "PLAYING" and self.next_turn == self.player_id
+                and self.paused_for is None)
 
 
 def parse_args():
@@ -144,8 +148,10 @@ def render_status(state):
             f"{them['hits']} hits / {them['shots_fired']} shots, "
             f"{them['cells_remaining']} ship cells left"
         )
-    if state.my_turn():
-        lines.append("=== YOUR TURN ===  Enter a target (e.g. E7), 'draw' to offer a draw, or 'quit'.")
+    if state.paused_for:
+        lines.append(f"Game paused: waiting for {state.paused_for} to reconnect...")
+    elif state.my_turn():
+        lines.append("=== YOUR TURN ===  Enter a target (e.g. E7), 'draw' to offer a draw, or 'quit' (forfeits).")
     elif state.phase == "PLAYING":
         lines.append(f"Waiting for {state.opponent_alias} ({state.opponent_id()})...")
     return "\n".join(lines)
@@ -172,10 +178,7 @@ def handle_message(state, msg):
         print(f"{payload['first_turn']} fires first. Each player has {payload['shot_limit']} shots.")
         print("Place your fleet: type 'random' or 'manual'.")
     elif msg_type == "PLACEMENT_ACK":
-        state.my_cells = set()
-        for ship in payload["ships"]:
-            length = next(s["length"] for s in state.fleet if s["name"] == ship["name"])
-            state.my_cells |= ship_cells(ship["row"], ship["col"], length, ship["orientation"])
+        load_ships(state, payload["ships"])
         state.phase = "PLACED"
         print(render_boards(state))
         if payload["waiting_for_opponent"]:
@@ -205,6 +208,14 @@ def handle_message(state, msg):
         state.phase = "PLAYING"
         print(f"\n{state.opponent_alias} declined the draw.")
         show_game(state)
+    elif msg_type == "PLAYER_DISCONNECTED":
+        state.paused_for = payload["alias"]
+        if state.phase in ("DRAW_OFFERED", "DRAW_RESPOND"):
+            state.phase = "PLAYING"
+        print(f"\n*** {payload['alias']} disconnected. Waiting up to "
+              f"{payload['grace_seconds']}s for them to reconnect... ***")
+    elif msg_type == "STATE_RESUME":
+        resume_game(state, payload)
     elif msg_type == "GAME_OVER":
         state.phase = "OVER"
         show_game_over(state, payload)
@@ -213,8 +224,43 @@ def handle_message(state, msg):
         if payload["code"] == "INVALID_PLACEMENT":
             state.phase = "PLACEMENT"
             print("Place your fleet: type 'random' or 'manual'.")
-        elif payload["code"] in ("GAME_FULL", "SERVER_SHUTDOWN"):
+        elif payload["code"] in ("GAME_FULL", "SERVER_SHUTDOWN", "ALIAS_TAKEN"):
             state.phase = "OVER"
+
+
+def load_ships(state, ships):
+    """Rebuild this player's ship cells from a list of ship placements."""
+    state.my_cells = set()
+    for ship in ships:
+        length = next(s["length"] for s in state.fleet if s["name"] == ship["name"])
+        state.my_cells |= ship_cells(ship["row"], ship["col"], length, ship["orientation"])
+
+
+def resume_game(state, payload):
+    """Restore boards, scores, and turn from a STATE_RESUME snapshot."""
+    state.player_id = payload["your_player_id"]
+    state.opponent_alias = payload["opponent_alias"]
+    state.fleet = payload["fleet"]
+    state.paused_for = None
+    state.incoming = {(s["row"], s["col"]): s["result"] for s in payload["shots_at_you"]}
+    state.outgoing = {(s["row"], s["col"]): s["result"] for s in payload["your_shots"]}
+    state.scores = payload["scores"]
+    state.next_turn = payload["next_turn"]
+    if payload["your_ships"]:
+        load_ships(state, payload["your_ships"])
+    print(f"\n*** {payload['message']} ***")
+    print(f"You are {state.player_id} vs {state.opponent_alias}.")
+    if payload["phase"] == "SHIP_PLACEMENT":
+        if payload["your_ships"]:
+            state.phase = "PLACED"
+            print(render_boards(state))
+            print(f"Fleet placed. Waiting for {state.opponent_alias} to place ships...")
+        else:
+            state.phase = "PLACEMENT"
+            print("Place your fleet: type 'random' or 'manual'.")
+        return
+    state.phase = "PLAYING"
+    show_game(state)
 
 
 def show_game_over(state, payload):
@@ -311,6 +357,7 @@ def handle_command(sock, state, text):
     command = text.strip().lower()
     if command == "quit":
         send(sock, state, "DISCONNECT", {"reason": "QUIT"})
+        state.quitting = True
         state.running = False
         return
     with state.lock:
@@ -338,6 +385,8 @@ def handle_command(sock, state, text):
             send(sock, state, "DRAW_RESPONSE", {"accepted": command == "yes"})
         else:
             print("Type 'yes' to accept the draw or 'no' to decline.")
+    elif phase == "PLAYING" and state.paused_for:
+        print(f"Game paused: waiting for {state.paused_for} to reconnect...")
     elif phase == "PLAYING" and my_turn:
         if command == "draw":
             with state.lock:
@@ -356,6 +405,16 @@ def handle_command(sock, state, text):
         print(f"It's {state.opponent_alias}'s turn. Please wait.")
     elif command:
         print("Please wait...")
+
+
+def abort_connection(sock):
+    """Close the socket with a TCP RST, as an abrupt network drop would."""
+    linger = struct.pack("HH", 1, 0) if sys.platform == "win32" else struct.pack("ii", 1, 0)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
+    except OSError:
+        pass
+    sock.close()
 
 
 def main():
@@ -378,16 +437,19 @@ def main():
                 break
             handle_command(sock, state, text)
     except (KeyboardInterrupt, EOFError):
-        print("\n[CLIENT] Leaving the game.")
-        if state.running:
-            send(sock, state, "DISCONNECT", {"reason": "CLIENT_SHUTDOWN"})
+        print("\n[CLIENT] Connection dropped. Rerun the client with the same name "
+              "within 60 seconds to rejoin the game.")
+        state.running = False
+        abort_connection(sock)
+        return
     finally:
         state.running = False
+    if state.quitting:
         try:
             sock.shutdown(socket.SHUT_WR)
         except OSError:
             pass
-        sock.close()
+    sock.close()
 
 
 if __name__ == "__main__":

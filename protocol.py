@@ -1,27 +1,24 @@
-import time
 import json
+import time
 
 VALID_TYPES = {
     "CONNECT", "DISCONNECT", "LOBBY_WAIT", "GAME_START",
     "PLACE_SHIPS", "PLACEMENT_ACK", "SHOT", "STATE_UPDATE",
     "GAME_OVER", "ERROR", "DRAW_OFFER", "DRAW_RESPONSE",
+    "STATE_RESUME", "PLAYER_DISCONNECTED",
 }
-
+ENVELOPE_KEYS = ("msg_type", "player_id", "payload", "timestamp")
 
 
 def build_message(msg_type, player_id, payload):
-    timestamp = int(time.time())
-    return {
-        "msg_type": msg_type,
-        "player_id": player_id,
-        "payload": payload,
-        "timestamp": int(time.time()),
-    }
+    return {"msg_type": msg_type, "player_id": player_id,
+            "payload": payload, "timestamp": int(time.time())}
+
 
 def encode_message(message):
     json_string = json.dumps(message) + "\n"
-    json_bytes = json_string.encode("utf-8")
-    return json_bytes
+    return json_string.encode("utf-8")
+
 
 def extract_lines(buffer):
     lines = []
@@ -32,10 +29,8 @@ def extract_lines(buffer):
         lines.append(line)
     return lines
 
-ENVELOPE_KEYS = ("msg_type", "player_id", "payload", "timestamp")
 
 def parse_message(line):
-    keys = ["msg_type", "player_id", "payload", "timestamp"]
     try:
         message = json.loads(line.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
@@ -47,4 +42,4 @@ def parse_message(line):
     if message["msg_type"] not in VALID_TYPES:
         return None
     return message
-
+    
