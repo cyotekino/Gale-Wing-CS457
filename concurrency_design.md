@@ -8,6 +8,8 @@ This document explains sprint 2 requirements regarding how the Battleship server
 
 The server uses non-blocking I/O multiplexing with Python's `selectors` module. All sockets are serviced by one event loop running in a single thread. There are no worker threads, so all game state is owned by that one thread.
 
+Sprint 5 extended the design with stateful reconnect: an unexpected drop no longer ends the game. The server holds the player's seat and the full game state for a 60-second grace period, and a player who reconnects with the same alias resumes exactly where they left off.
+
 ---
 
 ## 2. Server Concurrency Architecture
@@ -22,7 +24,7 @@ Battleship is a game involving two players taking strict turns and has explicit 
 - Each socket is registered with a `selectors.DefaultSelector()`.
 - Each loop iteration calls `sel.select(timeout=1.0)`. The call returns only the sockets that are ready to read or write, so the server never waits on a single slow or idle client.
 - Because sockets are non-blocking, `recv()` and `send()` return immediately with whatever data is available, or raise `BlockingIOError`, which the server treats as "try again next iteration."
-- The one-second timeout lets the loop wake up periodically even when no traffic arrives, which leaves room for housekeeping such as idle-client timeouts.
+- The one-second timeout lets the loop wake up periodically even when no traffic arrives, which the server uses to expire reconnect grace periods on time
 
 ### 2.3 Server data structures
 
@@ -36,6 +38,8 @@ class ClientConn:
     outbuf: bytearray      # bytes queued to send
     player_id: str         # "UNASSIGNED", "Player_1", or "Player_2"
     alias: str             # name from the CONNECT payload
+    closed: bool           # set by teardown so later events in the same batch are skipped
+    close_after_send: bool # close the socket once outbuf drains (GAME_FULL, ALIAS_TAKEN, GAME_OVER)
 ```
 
 All game state lives in a single `GameSession` object owned by the event loop:
@@ -51,6 +55,8 @@ class GameSession:
     hits: dict                  # {"Player_1": 0, "Player_2": 0}  (hits landed this game)
     shots_fired: dict           # {"Player_1": 0, "Player_2": 0}
     draw_offered_by: str | None # set while in DRAW_PENDING
+    layouts: dict               # {"Player_1": [ship placements], ...} for STATE_RESUME
+    disconnected: dict          # {"Player_1": grace_deadline} for players being held
 
 leaderboard: dict  # {alias: {"wins": 0, "losses": 0, "draws": 0}}, lives for the server's lifetime
 ```
@@ -75,6 +81,8 @@ When the listening socket is readable, a client is connecting:
    - **First player:** assigned `Player_1`, and the server queues `LOBBY_WAIT`.
    - **Second player:** assigned `Player_2`. The session moves to `GAME_START`, and the server queues `GAME_START` to both clients (each payload says which player they are and gives the opponent's alias). The session then moves to `SHIP_PLACEMENT`.
    - **Third or later connection:** the server queues `ERROR` with code `GAME_FULL`, flushes it, then unregisters and closes that socket. The server supports exactly two players per game, and extra connections never touch game state.
+   - **Duplicate alias:** a second player using the first player's alias gets `ERROR` (`ALIAS_TAKEN`) and is closed. Aliases must be unique because they identify a returning player.
+   - **Returning player:** if the alias matches a seat being held after a drop, the connection is reattached to that seat instead (Section 3.6).
 3. Any message other than `CONNECT` from an `UNASSIGNED` client is answered with `ERROR` (`NOT_CONNECTED`).
 
 ### 3.3 Active servicing (FSM states `SHIP_PLACEMENT` through `GAME_OVER`)
@@ -99,17 +107,20 @@ When the listening socket is readable, a client is connecting:
 
 Teardown happens on any of the following:
 
-- a `DISCONNECT` message,
-- `recv()` returning empty bytes,
-- `ConnectionResetError` or another `OSError` on `recv()` or `send()`,
-- rejection of an extra connection (`GAME_FULL`).
+- a `DISCONNECT` message (a deliberate quit),
+- `recv()` returning empty bytes (0-byte EOF),
+- `ConnectionResetError`, `BrokenPipeError`, `ConnectionAbortedError`, or another `OSError` on `recv()` or `send()` (including a failed TCP keepalive after a silent network drop),
+- the end of a `close_after_send` connection (`GAME_FULL`, `ALIAS_TAKEN`, or after `GAME_OVER`).
 
-The steps are:
+The server logs the cause, including the exception's class name (for example, `disconnected (caught ConnectionResetError)`). Detection rules and exception handling are specified in Section 2.4 of [`sow_template.md`](sow_template.md). The steps are:
 
-1. `sel.unregister(sock)`, then `sock.close()`.
-2. Remove the connection from `session.players`.
-3. If a game was in progress (`SHIP_PLACEMENT`, `PLAYER_TURN`, `DRAW_PENDING`), the remaining player wins by forfeit. The server updates the leaderboard and queues `GAME_OVER` (reason `FORFEIT`) to the remaining player.
-4. The session moves to `CLEANUP`: fleets, shots, hit counts, and the draw flag are reset. The leaderboard is kept. The session returns to `WAITING_FOR_PLAYERS`, with the remaining player (if any) re-registered as `Player_1` and sent `LOBBY_WAIT`.
+1. `sel.unregister(sock)`, then `sock.close()`, and set `conn.closed = True`.
+2. If the connection isn't a seated player in the current game, stop.
+3. If no game is active (`WAITING_FOR_PLAYERS`), remove the player from `session.players`.
+4. If a game is active (`SHIP_PLACEMENT`, `PLAYER_TURN`, `DRAW_PENDING`) and the cause was a `DISCONNECT` message, the remaining player wins by forfeit: the leaderboard is updated and `GAME_OVER` (reason `FORFEIT`) is sent.
+5. If a game is active and the drop was unexpected, the seat is **held** for reconnect (Section 3.6). The game is not ended.
+
+Whenever a game ends, `GAME_OVER` is sent to every connected player, both connections are closed after the message is flushed, and the session moves through `CLEANUP` back to an empty `WAITING_FOR_PLAYERS` lobby. Fleets, shots, hit counts, and the draw flag are reset. The leaderboard is kept.
 
 ### 3.5 Event loop sketch
 
@@ -129,11 +140,32 @@ while running:
             handle_read(conn)           # recv, frame, dispatch (handlers run to completion)
         if mask & selectors.EVENT_WRITE and not conn.closed:
             handle_write(conn)          # flush outbuf, partial sends allowed
+    expire_disconnects(session)         # forfeit any held seat whose 60 s grace period ran out
 ```
 
 The `conn.closed` check matters: `select()` returns a batch of ready sockets, and handling one event (for example, Player 2 disconnecting) can close a socket that appears later in the same batch. Skipping closed connections prevents operating on a dead socket.
 
+### 3.6 Stateful disconnect and reconnect
+
+**Holding the seat.** When a seated player drops unexpectedly during an active game, `hold_seat()`:
+
+1. Records `session.disconnected[player_id] = now + 60 s`. This is the `TEMPORARILY_DISCONNECTED` mark.
+2. Leaves every other part of the session untouched: both fleets and layouts, the shot history, hits and shots fired, the active turn, and the leaderboard stay in server memory. The closed `ClientConn` stays in `session.players` as a placeholder, and `queue_message()` silently skips it because it is closed.
+3. Cancels a pending draw offer (`DRAW_PENDING` returns to `PLAYER_TURN`).
+4. Logs the preserved state and sends the other player `PLAYER_DISCONNECTED`.
+
+If the other player is already being held, nobody is left to play, so the game ends immediately as `ABANDONED`, with no leaderboard change.
+
+**Pausing play.** While `session.disconnected` is non-empty, the `SHOT` and `DRAW_OFFER` handlers reject every request with `INVALID_STATE` ("Game paused"). The FSM state does not change during the grace period.
+
+**Reconnecting.** A new connection sends `CONNECT` with the dropped player's alias. `handle_connect()` checks held seats before anything else and, on a match, calls `resume_player()`. That function removes the grace deadline, gives the new `ClientConn` the held `player_id`, replaces the placeholder in `session.players`, and sends `STATE_RESUME` to both players. Each snapshot is built from that player's own point of view: their ships, the shots against them, their shots at the opponent, scores, and whose turn it is.
+
+**Expiry.** `select(timeout=1.0)` guarantees the loop runs at least once per second even with no traffic. After each pass, `expire_disconnects()` compares every deadline against `time.monotonic()`. An expired seat triggers the FSM's `Disconnect` transition: `GAME_OVER` with reason `FORFEIT` goes to the remaining player. `time.monotonic()` is used instead of wall-clock time so a system clock change can't shorten or extend the grace period.
+
+**Why this is still lock-free.** Holding, resuming, and expiring a seat all run as ordinary steps of the same event loop, so they can never interleave with a shot or with each other. A reconnect that arrives in the same `select()` batch as an expiry is handled in order: whichever runs first wins, and the other sees the updated state.
+
 ---
+## 4. State Isolation & Thread Safety Analysis
 
 ### 4.1 Shared resources
 
@@ -147,6 +179,8 @@ The `conn.closed` check matters: `select()` returns a batch of ready sockets, an
 | `session.players` (client list) | `broadcast()` | Accept, teardown | A broadcast to a socket that was just closed |
 | `leaderboard` | `GAME_OVER` broadcast | Game end, forfeit | A lost win or loss update |
 | Per-connection `inbuf` / `outbuf` | Read/write paths | Read/write paths, handlers | Interleaved bytes from two messages |
+| `session.disconnected` (grace deadlines) | `SHOT` and `DRAW_OFFER` handlers, `CONNECT` handler, expiry check | Teardown, `CONNECT` handler, expiry check | A reconnect and an expiry both acting on the same seat |
+| `session.layouts` | `STATE_RESUME` builder | `PLACE_SHIPS` handler, `CLEANUP` | A resumed player shown the wrong fleet |
 
 ### 4.2 Why no locks are needed
 
@@ -168,11 +202,13 @@ Each handler is effectively a critical section that the event loop guarantees fo
 | Several messages arriving in one `recv()` | The framing loop processes every complete line in `inbuf`, in order |
 | `send()` sending only part of a message | Per-connection `outbuf`, with leftover bytes flushed on the next `EVENT_WRITE` |
 | A slow handler stalling both players | Handlers do only in-memory work, with no blocking calls |
-| A client that connects and never sends anything | The `select()` timeout lets the loop check idle time and drop clients that never send `CONNECT` |
+| A client that connects and never sends anything | It holds no seat and touches no game state; its socket is only closed when it disconnects or keepalive fails |
+| A peer that vanishes without FIN or RST | `SO_KEEPALIVE` on every client socket surfaces the dead connection as an error on `recv()` within about 90 seconds |
 | A socket closed earlier in the same `select()` batch | The `conn.closed` check before servicing (Section 3.5) |
-| Disconnect in the middle of a game | Teardown declares a forfeit, broadcasts `GAME_OVER`, and resets through `CLEANUP` |
+| Unexpected disconnect in the middle of a game | The seat and all game state are held for 60 seconds, play pauses, and the player can resume with `STATE_RESUME` (Section 3.6) |
+| Deliberate quit in the middle of a game | Teardown declares a forfeit, broadcasts `GAME_OVER`, and resets through `CLEANUP` |
+| Grace period expiring while no traffic arrives | `select(timeout=1.0)` wakes the loop every second to run the expiry check |
 | A malicious or buggy client spamming messages | Every message is validated against the FSM state, and anything invalid only produces `ERROR` |
-
 If a later sprint adds a background thread (for example, a console for the server operator), that thread will not touch `GameSession` directly. It will pass requests to the event loop through a thread-safe `queue.Queue`, so the single-owner rule still holds.
 
 ---
@@ -192,7 +228,7 @@ When both players are in `session.placed`, the state becomes `PLAYER_TURN` with 
 
 For every `SHOT`, the handler runs these checks in order. The first failure returns `ERROR` to the sender only, and **no state is changed**:
 
-1. **State check:** `session.state == "PLAYER_TURN"`. Otherwise `ERROR` (`INVALID_STATE`). This covers shots during placement, during a pending draw, or after the game ended.
+1. **State check:** `session.state == "PLAYER_TURN"`, and no player is being held for reconnect. Otherwise `ERROR` (`INVALID_STATE`). This covers shots during placement, during a pending draw, while the game is paused, or after the game ended.
 2. **Identity check:** the `player_id` in the message matches the player assigned to this connection. The server trusts the connection, not the claimed ID, so a client can't impersonate its opponent. Otherwise `ERROR` (`INVALID_PLAYER`).
 3. **Turn check:** the sender is `session.active_turn`. Otherwise `ERROR` (`NOT_YOUR_TURN`).
 4. **Coordinate check:** `row` is a letter A-J and `col` is an integer 1-10. Otherwise `ERROR` (`INVALID_SHOT`).
@@ -226,7 +262,7 @@ A `DRAW_RESPONSE` from the player who made the offer, or when no offer is pendin
 - **Per-game score:** `session.hits` and `session.shots_fired`, keyed by `player_id`, plus remaining ship cells (17 minus hits taken). These reset in `CLEANUP`.
 - **Leaderboard:** the `leaderboard` dict, keyed by player alias, with wins, losses, and draws. It is updated exactly once per game, at the transition to `GAME_OVER` (including forfeits and accepted draws), and lasts for the lifetime of the server process.
 
-Only the `SHOT` handler, the `DRAW_RESPONSE` handler, and teardown write these values, and all of them run on the event-loop thread.
+Only the `SHOT` handler, the `DRAW_RESPONSE` handler, teardown, and the grace-period expiry check write these values, and all of them run on the event-loop thread. A player who drops and reconnects keeps their scores, because nothing is reset until the game actually ends.
 
 ### 6.2 What gets broadcast
 
@@ -272,7 +308,7 @@ Scores travel inside the existing Sprint 1 message types, so no new message type
 }
 ```
 
-`reason` is one of `ALL_SHIPS_SUNK`, `SHOT_LIMIT`, `DRAW`, or `FORFEIT`. `winner` is `null` for a tie or an accepted draw.
+`reason` is one of `ALL_SHIPS_SUNK`, `SHOT_LIMIT`, `DRAW`, `FORFEIT` (a deliberate quit, or a reconnect grace period that expired), or `ABANDONED` (both players dropped). `winner` is `null` for a tie, an accepted draw, or an abandoned game.
 
 `STATE_UPDATE` reports the shot cell and result to both players, but never sends ship positions. Each client keeps only its own fleet (from `PLACEMENT_ACK`) and builds its view of the opponent's board from the results it's told about. Ship locations never cross the network to the wrong player.
 
@@ -299,7 +335,7 @@ Physical delivery to two different machines can differ by a few milliseconds bec
 
 ## 7. Sequence Diagram
 
-The diagram shows one full game: connecting and the lobby, ship placement, the shot loop with valid and rejected moves, draw offers, the end of the game, and disconnects. Shots are shown from Player 1's side, and Player 2's turns mirror them.
+The diagram shows one full game: connecting and the lobby, ship placement, the shot loop with valid and rejected moves, draw offers, the end of the game, an unexpected disconnect with reconnect or forfeit, and a deliberate quit. Shots are shown from Player 1's side, and Player 2's turns mirror them.
 
 ```mermaid
 sequenceDiagram
@@ -372,9 +408,25 @@ sequenceDiagram
         end
     end
 
-    opt A player disconnects mid-game
-        C2->>S: DISCONNECT (or recv returns empty bytes)
-        Note over S: unregister() and close() Player_2 socket<br>Player_1 wins by forfeit, update leaderboard
+    opt Player 2 connection drops mid-game (RST, EOF, or keepalive failure)
+        Note over S: caught ConnectionResetError<br>unregister() and close() Player_2 socket<br>Mark Player_2 TEMPORARILY_DISCONNECTED<br>Keep boards, scores, and turn in memory
+        S-->>C1: PLAYER_DISCONNECTED (Player_2, grace: 60s)
+        C1->>S: SHOT (row: F, col: 2)
+        S-->>C1: ERROR (INVALID_STATE: game paused)
+        alt Player 2 reconnects within 60 seconds
+            C2->>S: CONNECT (same alias, new socket)
+            Note over S: Reattach new socket to Player_2 seat<br>Clear grace deadline
+            S-->>C1: STATE_RESUME (boards, scores, next turn)
+            S-->>C2: STATE_RESUME (boards, scores, next turn)
+        else Grace period expires
+            Note over S: Player_1 wins by forfeit<br>Update leaderboard
+            S-->>C1: GAME_OVER (forfeit, winner: Player_1, leaderboard)
+        end
+    end
+
+    opt A player quits on purpose
+        C2->>S: DISCONNECT
+        Note over S: Deliberate exit, no grace period<br>Player_1 wins by forfeit, update leaderboard
         S-->>C1: GAME_OVER (forfeit, winner: Player_1, leaderboard)
     end
 
@@ -389,6 +441,8 @@ sequenceDiagram
 
 **The shot loop.** When a `SHOT` arrives, the server checks, in order: game state, sender identity, whose turn it is, coordinate range, and whether the cell was already fired at. A failed check sends `ERROR` to the sender only and leaves the game state untouched. That's how out-of-turn and invalid moves are prevented from corrupting the board. A valid shot is recorded on the opponent's board, the hit count is updated, and the server checks for a win (17 hits) or the shot limit. If the game continues, the turn switches and the server queues the same `STATE_UPDATE`, including the result, both players' scores, and the next turn, to both clients in one handler call. If the game is over, the leaderboard is updated and `GAME_OVER` goes to both clients the same way.
 
-**Draws and disconnects.** The active player can offer a draw, which moves the server to `DRAW_PENDING` and relays the offer to the opponent. Shots are rejected until the opponent answers. If either player disconnects, the server unregisters and closes that socket, awards the remaining player the win by forfeit, and sends them `GAME_OVER`. Every path ends in `CLEANUP`, which clears the per-game state, keeps the leaderboard, and returns the server to `WAITING_FOR_PLAYERS`.
+**Draws.** The active player can offer a draw, which moves the server to `DRAW_PENDING` and relays the offer to the opponent. Shots are rejected until the opponent answers.
+
+**Disconnects and reconnects.** If a player's connection drops without a `DISCONNECT` message, the server catches the error (for example, `ConnectionResetError`), closes that socket, and holds the player's seat for 60 seconds with every part of the game state kept in memory. The other player receives `PLAYER_DISCONNECTED`, and shots are rejected while the game is paused. If the dropped player reruns the client with the same alias, the new socket is attached to the held seat and both players receive `STATE_RESUME`, so play continues with the same boards, scores, and turn. If the grace period runs out, the remaining player wins by forfeit. A player who quits on purpose with `DISCONNECT` forfeits immediately. Every ending path goes through `CLEANUP`, which clears the per-game state, keeps the leaderboard, and returns the server to `WAITING_FOR_PLAYERS`.
 
 **Why this stays consistent.** Every step above runs as one uninterrupted handler call on the single event-loop thread. Validation, the state change, and the broadcast to both clients all finish before the server looks at the next message. Neither player can sneak a move in between, and both clients always receive the same updates in the same order.
